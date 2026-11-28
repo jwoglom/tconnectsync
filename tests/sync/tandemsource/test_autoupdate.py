@@ -849,5 +849,380 @@ class TestAutoupdateFutureMaxDateOfEvents(unittest.TestCase):
         self.assertIsNotNone(autoupdate.last_max_date_with_events)
 
 
+class _Clock:
+    """Simulated wall clock: time.sleep() advances time.time(), so multi-cycle
+    behavior (failure thresholds, rolling averages) can be driven exactly."""
+
+    def __init__(self, start_iso="2025-11-19T12:00:00+00:00"):
+        self.now = arrow.get(start_iso).float_timestamp
+        self.sleeps = []
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def iso(self, offset_seconds=0):
+        return arrow.get(self.now + offset_seconds).isoformat()
+
+
+class _SimulatedAutoupdateBase(unittest.TestCase):
+    LOGGER = "tconnectsync.sync.tandemsource.autoupdate"
+
+    def make_secret(self, **overrides):
+        values = dict(
+            AUTOUPDATE_DEFAULT_SLEEP_SECONDS=300,
+            AUTOUPDATE_MAX_SLEEP_SECONDS=1500,
+            AUTOUPDATE_UNEXPECTED_NO_INDEX_SLEEP_SECONDS=60,
+            AUTOUPDATE_USE_FIXED_SLEEP=1,
+            AUTOUPDATE_MAX_LOOP_INVOCATIONS=1,
+            AUTOUPDATE_NO_DATA_FAILURE_MINUTES=9999,
+            AUTOUPDATE_FAILURE_MINUTES=9999,
+            AUTOUPDATE_RESTART_ON_FAILURE=False,
+        )
+        values.update(overrides)
+        return build_secrets(**values)
+
+    def run_sim(self, autoupdate, clock, max_date_fn, process_result=(1, 999),
+                pretend=False, features=None):
+        """Run autoupdate.process() to completion against the simulated clock.
+        `max_date_fn(clock)` returns the maxDateOfEvents string for each poll.
+        Returns (return_value, ProcessTimeRange mock, log output)."""
+        with patch(
+            "tconnectsync.sync.tandemsource.autoupdate.time.time", side_effect=clock.time
+        ), patch(
+            "tconnectsync.sync.tandemsource.autoupdate.time.sleep", side_effect=clock.sleep
+        ), patch(
+            "tconnectsync.sync.tandemsource.autoupdate.ChooseDevice"
+        ) as mock_choose, patch(
+            "tconnectsync.sync.tandemsource.autoupdate.ProcessTimeRange"
+        ) as mock_process, self.assertLogs(self.LOGGER, level="DEBUG") as logs:
+            mock_choose.return_value.choose.side_effect = lambda: {
+                "assignmentId": "d1",
+                "maxDateOfEvents": max_date_fn(clock),
+            }
+            mock_process.return_value.process.return_value = process_result
+
+            result = autoupdate.process(
+                _FakeTConnect(), _FakeNightscout(), pretend=pretend, features=features
+            )
+
+        return result, mock_process, logs.output
+
+
+class TestAutoupdateNoEventIndexAlarm(_SimulatedAutoupdateBase):
+    """Event index stopped changing: the pump probably isn't uploading."""
+
+    def test_logs_error_once_threshold_exceeded_and_keeps_running(self):
+        secret = self.make_secret(
+            AUTOUPDATE_NO_DATA_FAILURE_MINUTES=10, AUTOUPDATE_MAX_LOOP_INVOCATIONS=3
+        )
+        clock = _Clock()
+        stale = clock.iso(-60)
+
+        result, _, logs = self.run_sim(
+            TandemSourceAutoupdate(secret), clock, lambda c: stale
+        )
+
+        self.assertEqual(result, 0)
+        self.assertTrue(any("AutoupdateNoEventIndexesDetectedError" in m for m in logs))
+
+    def test_no_error_before_threshold(self):
+        secret = self.make_secret(
+            AUTOUPDATE_NO_DATA_FAILURE_MINUTES=10, AUTOUPDATE_MAX_LOOP_INVOCATIONS=2
+        )
+        clock = _Clock()
+        stale = clock.iso(-60)
+
+        _, _, logs = self.run_sim(TandemSourceAutoupdate(secret), clock, lambda c: stale)
+
+        # Only 5 minutes have passed by the second poll.
+        self.assertFalse(any("AutoupdateNoEventIndexesDetectedError" in m for m in logs))
+
+    def test_restart_on_failure_returns_1(self):
+        secret = self.make_secret(
+            AUTOUPDATE_NO_DATA_FAILURE_MINUTES=10,
+            AUTOUPDATE_RESTART_ON_FAILURE=True,
+            AUTOUPDATE_MAX_LOOP_INVOCATIONS=10,
+        )
+        clock = _Clock()
+        stale = clock.iso(-60)
+
+        result, _, logs = self.run_sim(
+            TandemSourceAutoupdate(secret), clock, lambda c: stale
+        )
+
+        self.assertEqual(result, 1)
+        self.assertTrue(any("AUTOUPDATE_RESTART_ON_FAILURE" in m for m in logs))
+        # Exits at the poll that crossed the threshold (t=600s), not later.
+        self.assertEqual(clock.sleeps, [300, 300])
+
+
+class TestAutoupdateNoNewDataAlarm(_SimulatedAutoupdateBase):
+    """Event indexes seen, but the API never returned data for them (or no
+    seqnum was ever reported): the second alarm."""
+
+    def test_logs_error_when_api_returns_no_data_for_too_long(self):
+        secret = self.make_secret(
+            AUTOUPDATE_FAILURE_MINUTES=10, AUTOUPDATE_MAX_LOOP_INVOCATIONS=3
+        )
+        clock = _Clock()
+        stale = clock.iso(-60)
+
+        # No event seqnum returned, so last_event_time never gets set and the
+        # first alarm can't mask this one.
+        result, _, logs = self.run_sim(
+            TandemSourceAutoupdate(secret), clock, lambda c: stale,
+            process_result=(0, None),
+        )
+
+        self.assertEqual(result, 0)
+        self.assertTrue(any("AutoupdateNoNewDataDetectedError" in m for m in logs))
+        self.assertFalse(any("AutoupdateNoEventIndexesDetectedError" in m for m in logs))
+
+    def test_restart_on_failure_returns_1(self):
+        secret = self.make_secret(
+            AUTOUPDATE_FAILURE_MINUTES=10,
+            AUTOUPDATE_RESTART_ON_FAILURE=True,
+            AUTOUPDATE_MAX_LOOP_INVOCATIONS=10,
+        )
+        clock = _Clock()
+        stale = clock.iso(-60)
+
+        result, _, _ = self.run_sim(
+            TandemSourceAutoupdate(secret), clock, lambda c: stale,
+            process_result=(0, None),
+        )
+
+        self.assertEqual(result, 1)
+
+    def test_no_error_without_a_successful_process_time_range(self):
+        """In pretend mode nothing is ever processed, so there is no baseline
+        to measure API silence against."""
+        secret = self.make_secret(
+            AUTOUPDATE_FAILURE_MINUTES=1, AUTOUPDATE_MAX_LOOP_INVOCATIONS=3
+        )
+        clock = _Clock()
+        stale = clock.iso(-60)
+
+        _, _, logs = self.run_sim(
+            TandemSourceAutoupdate(secret), clock, lambda c: stale, pretend=True
+        )
+
+        self.assertFalse(any("AutoupdateNoNewDataDetectedError" in m for m in logs))
+
+
+class TestAutoupdateUnexpectedNoIndexChange(_SimulatedAutoupdateBase):
+    def test_third_consecutive_no_change_poll_uses_short_sleep(self):
+        secret = self.make_secret(AUTOUPDATE_MAX_LOOP_INVOCATIONS=4)
+        clock = _Clock()
+        stale = clock.iso(-60)
+
+        result, _, logs = self.run_sim(
+            TandemSourceAutoupdate(secret), clock, lambda c: stale
+        )
+
+        # new data, then three no-change polls; the third trips the short sleep.
+        self.assertEqual(clock.sleeps, [300, 300, 300, 60])
+        self.assertTrue(any("AutoupdateNoIndexChangeWarning" in m for m in logs))
+        # The early-exit path must still honor AUTOUPDATE_MAX_LOOP_INVOCATIONS.
+        self.assertEqual(result, 0)
+
+    def test_new_data_resets_the_no_change_streak(self):
+        secret = self.make_secret(AUTOUPDATE_MAX_LOOP_INVOCATIONS=7)
+        clock = _Clock()
+        start = clock.now
+        stale = clock.iso(-60)
+
+        def max_date(c):
+            # Polls land at 0, 300, 600, 900 (then 60s apart: 960, 1020, 1080).
+            # Advance the reported max date only at the 7th poll (t=1080).
+            if c.now >= start + 1080:
+                return c.iso(-30)
+            return stale
+
+        autoupdate = TandemSourceAutoupdate(secret)
+        self.run_sim(autoupdate, clock, max_date)
+
+        # Streak reached the short-sleep state, then the new data cleared it.
+        self.assertEqual(autoupdate.time_diffs_between_attempts, [])
+        self.assertEqual(clock.sleeps[-1], 300)
+
+    def test_api_success_clears_failure_counters_on_the_short_sleep_path(self):
+        secret = self.make_secret(AUTOUPDATE_MAX_LOOP_INVOCATIONS=4)
+        clock = _Clock()
+        stale = clock.iso(-60)
+        autoupdate = TandemSourceAutoupdate(secret)
+        autoupdate.consecutive_failures = 2
+        autoupdate.first_failure_time = clock.now - 100
+
+        self.run_sim(autoupdate, clock, lambda c: stale)
+
+        self.assertEqual(autoupdate.consecutive_failures, 0)
+        self.assertIsNone(autoupdate.first_failure_time)
+
+
+class TestAutoupdateSleepCalculation(_SimulatedAutoupdateBase):
+    def _no_change_iteration(self, secret, diffs):
+        """One poll with unchanged data, so the rolling list isn't appended to."""
+        clock = _Clock()
+        autoupdate = TandemSourceAutoupdate(secret)
+        autoupdate.time_diffs_between_updates = list(diffs)
+        autoupdate.last_max_date_with_events = clock.now - 60
+        self.run_sim(autoupdate, clock, lambda c: c.iso(-60))
+        return autoupdate, clock
+
+    def test_uses_rolling_average_with_three_or_more_samples(self):
+        secret = self.make_secret(AUTOUPDATE_USE_FIXED_SLEEP=0)
+        _, clock = self._no_change_iteration(secret, [100.0, 200.0, 300.0])
+        self.assertEqual(clock.sleeps, [200.0])
+
+    def test_uses_default_sleep_with_fewer_than_three_samples(self):
+        secret = self.make_secret(AUTOUPDATE_USE_FIXED_SLEEP=0)
+        _, clock = self._no_change_iteration(secret, [10.0, 10.0])
+        self.assertEqual(clock.sleeps, [300])
+
+    def test_rolling_average_is_capped_at_max_sleep(self):
+        secret = self.make_secret(AUTOUPDATE_USE_FIXED_SLEEP=0)
+        _, clock = self._no_change_iteration(secret, [5000.0, 5000.0, 5000.0])
+        self.assertEqual(clock.sleeps, [1500])
+
+    def test_fixed_sleep_ignores_rolling_average(self):
+        secret = self.make_secret(AUTOUPDATE_USE_FIXED_SLEEP=1)
+        _, clock = self._no_change_iteration(secret, [10.0] * 5)
+        self.assertEqual(clock.sleeps, [300])
+
+    def test_rolling_list_keeps_only_latest_ten(self):
+        secret = self.make_secret(AUTOUPDATE_USE_FIXED_SLEEP=0)
+        clock = _Clock()
+        autoupdate = TandemSourceAutoupdate(secret)
+        autoupdate.time_diffs_between_updates = [float(n) for n in range(1, 11)]
+        autoupdate.last_max_date_with_events = clock.now - 100
+        autoupdate.last_event_seqnum = 1
+
+        # New data: appends one diff (11 entries), which must be trimmed to 10.
+        self.run_sim(autoupdate, clock, lambda c: c.iso(-10))
+
+        self.assertEqual(len(autoupdate.time_diffs_between_updates), 10)
+        self.assertNotIn(1.0, autoupdate.time_diffs_between_updates)
+
+    def test_steady_new_data_converges_on_observed_cadence(self):
+        """Happy path over several cycles: every poll finds new data, and the
+        sleep follows the observed gap once there are three samples."""
+        secret = self.make_secret(
+            AUTOUPDATE_USE_FIXED_SLEEP=0, AUTOUPDATE_MAX_LOOP_INVOCATIONS=4
+        )
+        clock = _Clock()
+
+        _, mock_process, _ = self.run_sim(
+            TandemSourceAutoupdate(secret), clock, lambda c: c.iso(-10)
+        )
+
+        self.assertEqual(mock_process.return_value.process.call_count, 4)
+        # Each recorded gap is 310s (300s sleep + the 10s max-date offset).
+        self.assertEqual(clock.sleeps, [300, 300, 300, 310])
+
+
+class TestAutoupdateFeaturesPassthrough(_SimulatedAutoupdateBase):
+    def test_default_features_used_when_none_given(self):
+        from tconnectsync.features import DEFAULT_FEATURES
+
+        clock = _Clock()
+        _, mock_process, _ = self.run_sim(
+            TandemSourceAutoupdate(self.make_secret()), clock, lambda c: c.iso(-60)
+        )
+
+        self.assertEqual(mock_process.call_args.kwargs["features"], DEFAULT_FEATURES)
+
+    def test_explicit_features_passed_through(self):
+        clock = _Clock()
+        features = ["BASAL"]
+        _, mock_process, _ = self.run_sim(
+            TandemSourceAutoupdate(self.make_secret()), clock, lambda c: c.iso(-60),
+            features=features,
+        )
+
+        self.assertEqual(mock_process.call_args.kwargs["features"], features)
+
+
+class TestAutoupdateFutureDateTransitions(_SimulatedAutoupdateBase):
+    def test_sane_then_future_then_same_sane_keeps_checkpoint(self):
+        """The real-world sequence from #178, with the date going back to the
+        value we had before the blip: the checkpoint survives the bad value, so
+        the unchanged date is correctly treated as no new data."""
+        secret = self.make_secret(AUTOUPDATE_MAX_LOOP_INVOCATIONS=3)
+        clock = _Clock()
+        sane = clock.iso(-60)
+        dates = iter([sane, "2056-01-14T10:40:51+00:00", sane])
+
+        autoupdate = TandemSourceAutoupdate(secret)
+        _, mock_process, logs = self.run_sim(autoupdate, clock, lambda c: next(dates))
+
+        # poll 1: new; poll 2: future fallback; poll 3: unchanged -> no process.
+        self.assertEqual(mock_process.return_value.process.call_count, 2)
+        self.assertEqual(
+            autoupdate.last_max_date_with_events, arrow.get(sane).float_timestamp
+        )
+        self.assertTrue(any("no longer in the future" in m for m in logs))
+        self.assertTrue(any("No new reported tandemsource data" in m for m in logs))
+        self.assertFalse(autoupdate.warned_future_max_date)
+
+    def test_warning_repeats_if_the_bad_date_comes_back(self):
+        secret = self.make_secret(AUTOUPDATE_MAX_LOOP_INVOCATIONS=4)
+        clock = _Clock()
+        future = "2056-01-14T10:40:51+00:00"
+        dates = iter([future, clock.iso(-60), clock.iso(-30), future])
+
+        _, _, logs = self.run_sim(
+            TandemSourceAutoupdate(secret), clock, lambda c: next(dates)
+        )
+
+        self.assertEqual(sum("is in the future" in m for m in logs), 2)
+
+    def test_future_date_within_tolerance_uses_normal_detection(self):
+        secret = self.make_secret(AUTOUPDATE_MAX_LOOP_INVOCATIONS=2)
+        clock = _Clock()
+        # 23h ahead: inside the 24h tolerance, so it is a real (skewed) value.
+        skewed = clock.iso(23 * 3600)
+
+        autoupdate = TandemSourceAutoupdate(secret)
+        _, mock_process, logs = self.run_sim(autoupdate, clock, lambda c: skewed)
+
+        self.assertEqual(mock_process.return_value.process.call_count, 1)
+        self.assertFalse(any("is in the future" in m for m in logs))
+
+    def test_future_date_beyond_tolerance_is_ignored(self):
+        secret = self.make_secret(AUTOUPDATE_MAX_LOOP_INVOCATIONS=2)
+        clock = _Clock()
+        bad = clock.iso(25 * 3600)
+
+        _, mock_process, logs = self.run_sim(
+            TandemSourceAutoupdate(secret), clock, lambda c: bad
+        )
+
+        self.assertEqual(mock_process.return_value.process.call_count, 2)
+        self.assertTrue(any("is in the future" in m for m in logs))
+
+    def test_future_date_does_not_trigger_stall_alarms(self):
+        """Polling every cycle is itself 'successful', so neither failure alarm
+        should fire just because the reported index never advances."""
+        secret = self.make_secret(
+            AUTOUPDATE_NO_DATA_FAILURE_MINUTES=10,
+            AUTOUPDATE_FAILURE_MINUTES=10,
+            AUTOUPDATE_RESTART_ON_FAILURE=True,
+            AUTOUPDATE_MAX_LOOP_INVOCATIONS=6,
+        )
+        clock = _Clock()
+
+        result, _, logs = self.run_sim(
+            TandemSourceAutoupdate(secret), clock, lambda c: "2056-01-14T10:40:51+00:00"
+        )
+
+        self.assertEqual(result, 0)
+        self.assertFalse(any("Error" in m and "Autoupdate" in m for m in logs))
+
+
 if __name__ == "__main__":
     unittest.main()
