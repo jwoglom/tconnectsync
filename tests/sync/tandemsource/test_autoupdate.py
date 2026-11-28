@@ -719,7 +719,7 @@ class TestTandemSourceAutoupdate(unittest.TestCase):
 
         with mock.patch('tconnectsync.sync.tandemsource.autoupdate.ChooseDevice', FakeChooseDevice), \
              mock.patch('tconnectsync.sync.tandemsource.autoupdate.ProcessTimeRange', FakeProcessTimeRange), \
-             mock.patch('tconnectsync.sync.tandemsource.autoupdate.time.time', return_value=1000), \
+             mock.patch('tconnectsync.sync.tandemsource.autoupdate.time.time', return_value=arrow.get('2025-11-19T00:00:00Z').float_timestamp), \
              mock.patch('tconnectsync.sync.tandemsource.autoupdate.time.sleep', return_value=None), \
              self.assertLogs('tconnectsync.sync.tandemsource.autoupdate', level='INFO') as logs:
             result = autoupdate.process(object(), object(), pretend=False)
@@ -731,7 +731,7 @@ class TestTandemSourceAutoupdate(unittest.TestCase):
         autoupdate = TandemSourceAutoupdate(self.secret)
 
         with mock.patch('tconnectsync.sync.tandemsource.autoupdate.ChooseDevice', FakeChooseDevice), \
-             mock.patch('tconnectsync.sync.tandemsource.autoupdate.time.time', return_value=2000), \
+             mock.patch('tconnectsync.sync.tandemsource.autoupdate.time.time', return_value=arrow.get('2025-11-19T00:00:00Z').float_timestamp), \
              mock.patch('tconnectsync.sync.tandemsource.autoupdate.time.sleep', return_value=None), \
              self.assertLogs('tconnectsync.sync.tandemsource.autoupdate', level='INFO') as logs:
             result = autoupdate.process(object(), object(), pretend=True)
@@ -739,6 +739,114 @@ class TestTandemSourceAutoupdate(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertIsNone(autoupdate.last_successful_process_time_range)
         self.assertTrue(any('No new reported tandemsource data.' in message for message in logs.output))
+
+
+class TestAutoupdateFutureMaxDateOfEvents(unittest.TestCase):
+    """Regression for issue #178: after the pump clock was set to 2056, Tandem
+    kept reporting that maxDateOfEvents forever, so "has it advanced?" change
+    detection never fired again and new events were never synced."""
+
+    def setUp(self):
+        self.secret = build_secrets(
+            AUTOUPDATE_DEFAULT_SLEEP_SECONDS=300,
+            AUTOUPDATE_MAX_SLEEP_SECONDS=1500,
+            AUTOUPDATE_UNEXPECTED_NO_INDEX_SLEEP_SECONDS=60,
+            AUTOUPDATE_USE_FIXED_SLEEP=0,
+            AUTOUPDATE_MAX_LOOP_INVOCATIONS=3,
+            AUTOUPDATE_NO_DATA_FAILURE_MINUTES=180,
+            AUTOUPDATE_FAILURE_MINUTES=75,
+            AUTOUPDATE_RESTART_ON_FAILURE=False,
+        )
+
+    def _run(self, autoupdate, max_dates, pretend=False):
+        """Run one loop iteration per entry in `max_dates` (ISO strings)."""
+        self.secret.AUTOUPDATE_MAX_LOOP_INVOCATIONS = len(max_dates)
+        sleep_calls = []
+        devices = iter([{"assignmentId": "d1", "maxDateOfEvents": d} for d in max_dates])
+
+        with patch(
+            "tconnectsync.sync.tandemsource.autoupdate.time.sleep",
+            side_effect=lambda s: sleep_calls.append(s),
+        ), patch(
+            "tconnectsync.sync.tandemsource.autoupdate.ChooseDevice"
+        ) as mock_choose, patch(
+            "tconnectsync.sync.tandemsource.autoupdate.ProcessTimeRange"
+        ) as mock_process:
+            mock_choose.return_value.choose.side_effect = lambda: next(devices)
+            mock_process.return_value.process.return_value = (2, 999)
+
+            autoupdate.process(_FakeTConnect(), _FakeNightscout(), pretend=pretend)
+
+        return mock_process, sleep_calls
+
+    def test_future_date_polls_every_cycle_without_advancing(self):
+        autoupdate = TandemSourceAutoupdate(self.secret)
+        future = "2056-01-14T10:40:51+00:00"
+
+        with self.assertLogs("tconnectsync.sync.tandemsource.autoupdate", level="INFO") as logs:
+            mock_process, sleep_calls = self._run(autoupdate, [future] * 3)
+
+        # The identical future value never "advances", yet we still process each cycle.
+        self.assertEqual(mock_process.return_value.process.call_count, 3)
+        self.assertEqual(sleep_calls, [300, 300, 300])
+        self.assertFalse(any("No new reported tandemsource data" in m for m in logs.output))
+        # Warned once, not every cycle.
+        self.assertEqual(sum("is in the future" in m for m in logs.output), 1)
+
+    def test_future_date_is_not_stored_as_checkpoint(self):
+        autoupdate = TandemSourceAutoupdate(self.secret)
+
+        self._run(autoupdate, ["2056-01-14T10:40:51+00:00"])
+
+        self.assertIsNone(autoupdate.last_max_date_with_events)
+        self.assertEqual(autoupdate.time_diffs_between_updates, [])
+        self.assertIsNotNone(autoupdate.last_successful_process_time_range)
+
+    def test_future_date_ignores_rolling_average_sleep(self):
+        autoupdate = TandemSourceAutoupdate(self.secret)
+        autoupdate.time_diffs_between_updates = [60.0, 60.0, 60.0]
+
+        _, sleep_calls = self._run(autoupdate, ["2056-01-14T10:40:51+00:00"])
+
+        self.assertEqual(sleep_calls, [300])
+
+    def test_recovers_when_date_returns_to_normal(self):
+        autoupdate = TandemSourceAutoupdate(self.secret)
+        sane = arrow.utcnow().shift(minutes=-5).isoformat()
+
+        with self.assertLogs("tconnectsync.sync.tandemsource.autoupdate", level="INFO") as logs:
+            mock_process, _ = self._run(
+                autoupdate, ["2056-01-14T10:40:51+00:00", sane, sane]
+            )
+
+        # Cycle 1: future (process). Cycle 2: first sane value counts as new
+        # (process). Cycle 3: unchanged sane value -> normal no-new-data path.
+        self.assertEqual(mock_process.return_value.process.call_count, 2)
+        self.assertTrue(any("no longer in the future" in m for m in logs.output))
+        self.assertTrue(any("No new reported tandemsource data" in m for m in logs.output))
+        self.assertIsNotNone(autoupdate.last_max_date_with_events)
+
+    def test_pretend_mode_does_not_process(self):
+        autoupdate = TandemSourceAutoupdate(self.secret)
+
+        mock_process, sleep_calls = self._run(
+            autoupdate, ["2056-01-14T10:40:51+00:00"], pretend=True
+        )
+
+        mock_process.return_value.process.assert_not_called()
+        self.assertEqual(sleep_calls, [300])
+
+    def test_modest_skew_is_not_treated_as_future(self):
+        """A few hours of timezone skew is the existing, handled case; it must
+        keep using normal change detection rather than the future fallback."""
+        autoupdate = TandemSourceAutoupdate(self.secret)
+        skewed = arrow.utcnow().shift(hours=2).isoformat()
+
+        with self.assertLogs("tconnectsync.sync.tandemsource.autoupdate", level="INFO") as logs:
+            self._run(autoupdate, [skewed])
+
+        self.assertFalse(any("is in the future" in m for m in logs.output))
+        self.assertIsNotNone(autoupdate.last_max_date_with_events)
 
 
 if __name__ == "__main__":
