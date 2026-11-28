@@ -21,6 +21,12 @@ RETRY_INITIAL_SLEEP_SECONDS = 30
 # ERROR, so a sustained outage doesn't hide quietly inside the backoff.
 RETRY_ESCALATE_AFTER_FAILURES = 3
 
+# A reported maxDateOfEvents further ahead of the wall clock than this is
+# treated as bad pump metadata (e.g. the pump clock was accidentally set years
+# into the future), not as a real "new data" signal. Kept well above the few
+# hours of timezone skew seen on the EU servers.
+FUTURE_MAX_DATE_TOLERANCE_SECONDS = 24 * 60 * 60
+
 class TandemSourceAutoupdate:
     """Wrap access to secrets for easier testing."""
     def __init__(self, secret):
@@ -32,6 +38,7 @@ class TandemSourceAutoupdate:
         self.last_event_time = 0
         self.last_attempt_time = 0
         self.last_event_seqnum = None
+        self.warned_future_max_date = False
         self.last_successful_process_time_range = None
         self.time_diffs_between_attempts = []
         self.time_diffs_between_updates = []
@@ -61,8 +68,41 @@ class TandemSourceAutoupdate:
                 tconnectDevice = ChooseDevice(self.secret, tconnect).choose()
 
                 event_seqnum = None
+                force_default_sleep = False
                 cur_max_date_with_events = arrow.get(naive_local_to_utc(tconnectDevice['maxDateOfEvents'])).float_timestamp
-                if not self.last_max_date_with_events or cur_max_date_with_events > self.last_max_date_with_events:
+                if cur_max_date_with_events > now + FUTURE_MAX_DATE_TOLERANCE_SECONDS:
+                    # Tandem can keep reporting a bogus future maxDateOfEvents
+                    # (e.g. 2056) after the pump clock is corrected, and it never
+                    # advances past that. Change detection on it would stall
+                    # silently forever, so ignore it as an index signal: don't
+                    # store it as the checkpoint, and poll the usual 24h window
+                    # every default-sleep cycle until a sane value is reported.
+                    if not self.warned_future_max_date:
+                        logger.warning(
+                            'Tandem reported maxDateOfEvents %s, which is in the future (now: %s). '
+                            'Ignoring it for new-data detection and polling every %ds instead. '
+                            'This usually means the pump clock was set incorrectly at some point.' % (
+                                tconnectDevice['maxDateOfEvents'], arrow.get(now),
+                                self.secret.AUTOUPDATE_DEFAULT_SLEEP_SECONDS
+                            )
+                        )
+                        self.warned_future_max_date = True
+
+                    if pretend:
+                        logger.info('Would update now if not in pretend mode')
+                    else:
+                        added, _ = ProcessTimeRange(tconnect, nightscout, tconnectDevice, pretend, self.secret, features=features).process(time_start, time_end)
+                        logger.info('Added %d items from ProcessTimeRange (future maxDateOfEvents)' % added)
+                        self.last_successful_process_time_range = now
+
+                    self.last_attempt_time = now
+                    self.time_diffs_between_attempts = []
+                    force_default_sleep = True
+                elif not self.last_max_date_with_events or cur_max_date_with_events > self.last_max_date_with_events:
+                    if self.warned_future_max_date:
+                        logger.info('Reported maxDateOfEvents is no longer in the future; resuming normal new-data detection.')
+                        self.warned_future_max_date = False
+
                     logger.info('New reported tandemsource data. (cur_max_date: %s last_max_date: %s)' % (cur_max_date_with_events, self.last_max_date_with_events))
 
                     if pretend:
@@ -98,6 +138,10 @@ class TandemSourceAutoupdate:
                     self.last_attempt_time = now
                     self.time_diffs_between_attempts = []
                 else:
+                    if self.warned_future_max_date:
+                        logger.info('Reported maxDateOfEvents is no longer in the future; resuming normal new-data detection.')
+                        self.warned_future_max_date = False
+
                     logger.info('No new reported tandemsource data. cur_max_date: %s (%s) last_event_time: %s (%s)' % (
                         arrow.get(cur_max_date_with_events) if cur_max_date_with_events else None,
                         '%dm ago' % ((now - cur_max_date_with_events)//60) if cur_max_date_with_events else None,
@@ -170,7 +214,7 @@ class TandemSourceAutoupdate:
                 sleep_secs = self.secret.AUTOUPDATE_DEFAULT_SLEEP_SECONDS
 
                 # Sleep for a rolling average of time between updates
-                if self.secret.AUTOUPDATE_USE_FIXED_SLEEP != 1:
+                if self.secret.AUTOUPDATE_USE_FIXED_SLEEP != 1 and not force_default_sleep:
                     logger.debug("Time diffs between updates: %s" % self.time_diffs_between_updates)
 
                     # Only keep the 10 latest time diffs
